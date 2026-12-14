@@ -1,0 +1,15 @@
+diff --git a/sandbox/policy/BUILD.gn b/sandbox/policy/BUILD.gn
+index 37e2d2a50aa2c..366674cc7582e 100644
+--- a/sandbox/policy/BUILD.gn
++++ b/sandbox/policy/BUILD.gn
+@@ -147,6 +147,10 @@ static_library("hook_util") {
+       "win/hook_util/hook_util.cc",
+       "win/hook_util/hook_util.h",
+     ]
++    include_dirs = [
++      "//base/allocator/partition_allocator/src",
++      "$root_gen_dir/base/allocator/partition_allocator/src",
++    ]
+     deps = [
+       "//base:base_static",  # pe_image
+       "//base:compiler_specific",
