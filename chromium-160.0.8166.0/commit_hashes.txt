@@ -1,3 +1,4 @@
+custom_r3_stealth_antifp
 custom_win11_stealth_devtools
 linux_cross_build_fixes
 rust01

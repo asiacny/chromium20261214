@@ -1,0 +1,1175 @@
+diff --git a/third_party/blink/renderer/platform/fp_stealth_helper.h b/third_party/blink/renderer/platform/fp_stealth_helper.h
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/platform/fp_stealth_helper.h
+@@ -0,0 +1,382 @@
++// Copyright 2026 Custom Stealth & Deterministic Anti-Fingerprint Helper
++// Private header-only engine included only by patched Blink .cc units.
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_FP_STEALTH_HELPER_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FP_STEALTH_HELPER_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <string>
++#include <string_view>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++
++namespace blink::fp_stealth {
++
++inline uint64_t SplitMix64(uint64_t x) {
++  x += 0x9E3779B97F4A7C15ULL;
++  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++  return x ^ (x >> 31);
++}
++
++inline uint64_t Fnv1a64(std::string_view s) {
++  uint64_t h = 14695981039346656037ULL;
++  for (unsigned char c : s) {
++    h ^= static_cast<uint64_t>(c);
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++struct FpConfig {
++  bool enabled = true;
++  uint64_t seed = 0x57494E3131465031ULL;
++  std::string gpu_preset = "auto";
++  std::string gpu_vendor_override;
++  std::string gpu_renderer_override;
++  unsigned cores = 8;
++  float memory_gb = 8.0f;
++};
++
++inline const FpConfig& GetConfig() {
++  static const FpConfig kConfig = []() {
++    FpConfig cfg;
++    const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd) {
++      return cfg;
++    }
++    if (cmd->HasSwitch("fp-disable")) {
++      cfg.enabled = false;
++      return cfg;
++    }
++    std::string raw_seed = cmd->GetSwitchValueASCII("fp-seed");
++    if (!raw_seed.empty()) {
++      cfg.seed = SplitMix64(Fnv1a64(raw_seed));
++    } else {
++      cfg.seed = SplitMix64(0x57494E3131465031ULL);
++    }
++
++    std::string preset =
++        base::ToLowerASCII(cmd->GetSwitchValueASCII("fp-gpu-preset"));
++    if (preset == "nvidia" || preset == "intel" || preset == "amd" ||
++        preset == "auto") {
++      cfg.gpu_preset = preset;
++    }
++    cfg.gpu_vendor_override = cmd->GetSwitchValueASCII("fp-gpu-vendor");
++    cfg.gpu_renderer_override = cmd->GetSwitchValueASCII("fp-gpu-renderer");
++
++    // Deterministic Win11 CPU core count from {4, 8, 12, 16} or --fp-cores
++    static constexpr unsigned kCorePool[4] = {4, 8, 12, 16};
++    cfg.cores = kCorePool[SplitMix64(cfg.seed ^ 0x434F524553ULL) % 4];
++    std::string cores_str = cmd->GetSwitchValueASCII("fp-cores");
++    unsigned parsed_cores = 0;
++    if (!cores_str.empty() && base::StringToUint(cores_str, &parsed_cores) &&
++        parsed_cores >= 1 && parsed_cores <= 64) {
++      cfg.cores = parsed_cores;
++    }
++
++    // Align navigator.deviceMemory to Chrome Win11 cap 8 GB or --fp-memory
++    cfg.memory_gb = 8.0f;
++    std::string mem_str = cmd->GetSwitchValueASCII("fp-memory");
++    double parsed_mem = 0.0;
++    if (!mem_str.empty() && base::StringToDouble(mem_str, &parsed_mem) &&
++        parsed_mem >= 0.25 && parsed_mem <= 64.0) {
++      cfg.memory_gb = static_cast<float>(parsed_mem);
++    }
++    return cfg;
++  }();
++  return kConfig;
++}
++
++struct GpuProfile {
++  const char* gl_vendor;
++  const char* gl_renderer;
++  const char* wgpu_vendor;
++  const char* wgpu_arch;
++  const char* wgpu_desc;
++};
++
++inline const GpuProfile& SelectGpuProfile(std::string_view real_vendor,
++                                          std::string_view real_renderer) {
++  static constexpr GpuProfile kNvidiaPool[] = {
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x000021C4) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "turing", "NVIDIA GeForce GTX 1660 SUPER"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 2060 (0x00001F08) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "turing", "NVIDIA GeForce RTX 2060"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 2070 SUPER (0x00001E84) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "turing", "NVIDIA GeForce RTX 2070 SUPER"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "ampere", "NVIDIA GeForce RTX 3060"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x00002489) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "ampere", "NVIDIA GeForce RTX 3060 Ti"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x00002484) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "ampere", "NVIDIA GeForce RTX 3070"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "ada-lovelace", "NVIDIA GeForce RTX 4060"},
++      {"Google Inc. (NVIDIA)",
++       "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "nvidia", "ada-lovelace", "NVIDIA GeForce RTX 4070"},
++  };
++  static constexpr GpuProfile kIntelPool[] = {
++      {"Google Inc. (Intel)",
++       "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "intel", "gen-9", "Intel(R) UHD Graphics 630"},
++      {"Google Inc. (Intel)",
++       "ANGLE (Intel, Intel(R) UHD Graphics 730 (0x00004692) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "intel", "gen-12lp", "Intel(R) UHD Graphics 730"},
++      {"Google Inc. (Intel)",
++       "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "intel", "gen-12lp", "Intel(R) UHD Graphics 770"},
++      {"Google Inc. (Intel)",
++       "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "intel", "gen-12lp", "Intel(R) Iris(R) Xe Graphics"},
++      {"Google Inc. (Intel)",
++       "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "intel", "gen-12lp", "Intel(R) Iris(R) Xe Graphics"},
++  };
++  static constexpr GpuProfile kAmdPool[] = {
++      {"Google Inc. (AMD)",
++       "ANGLE (AMD, AMD Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "amd", "gcn-4", "AMD Radeon RX 580 Series"},
++      {"Google Inc. (AMD)",
++       "ANGLE (AMD, AMD Radeon RX 5700 XT (0x0000731F) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "amd", "rdna-1", "AMD Radeon RX 5700 XT"},
++      {"Google Inc. (AMD)",
++       "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "amd", "rdna-2", "AMD Radeon RX 6600"},
++      {"Google Inc. (AMD)",
++       "ANGLE (AMD, AMD Radeon RX 6700 XT (0x000073DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "amd", "rdna-2", "AMD Radeon RX 6700 XT"},
++      {"Google Inc. (AMD)",
++       "ANGLE (AMD, AMD Radeon RX 7600 (0x00007480) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++       "amd", "rdna-3", "AMD Radeon RX 7600"},
++  };
++
++  const FpConfig& cfg = GetConfig();
++  int family = 0;  // 0=nvidia, 1=intel, 2=amd
++  if (cfg.gpu_preset == "intel") {
++    family = 1;
++  } else if (cfg.gpu_preset == "amd") {
++    family = 2;
++  } else if (cfg.gpu_preset == "nvidia") {
++    family = 0;
++  } else {
++    std::string joined = base::ToLowerASCII(std::string(real_vendor) + " " +
++                                            std::string(real_renderer));
++    if (joined.find("nvidia") != std::string::npos ||
++        joined.find("geforce") != std::string::npos ||
++        joined.find("quadro") != std::string::npos ||
++        joined.find("rtx") != std::string::npos ||
++        joined.find("gtx") != std::string::npos) {
++      family = 0;
++    } else if (joined.find("amd") != std::string::npos ||
++               joined.find("radeon") != std::string::npos ||
++               joined.find("ati ") != std::string::npos) {
++      family = 2;
++    } else if (joined.find("intel") != std::string::npos ||
++               joined.find("uhd") != std::string::npos ||
++               joined.find("iris") != std::string::npos ||
++               joined.find("hd graphics") != std::string::npos) {
++      family = 1;
++    } else {
++      family = 0;  // Safe fallback to NVIDIA
++    }
++  }
++
++  uint64_t idx_hash = SplitMix64(cfg.seed ^ 0x47505550524F46ULL);
++  if (family == 1) {
++    return kIntelPool[idx_hash % (sizeof(kIntelPool) / sizeof(kIntelPool[0]))];
++  }
++  if (family == 2) {
++    return kAmdPool[idx_hash % (sizeof(kAmdPool) / sizeof(kAmdPool[0]))];
++  }
++  return kNvidiaPool[idx_hash % (sizeof(kNvidiaPool) / sizeof(kNvidiaPool[0]))];
++}
++
++inline std::string GetSpoofedWebGLVendor(std::string_view real_vendor,
++                                         std::string_view real_renderer) {
++  const FpConfig& cfg = GetConfig();
++  if (!cfg.gpu_vendor_override.empty()) {
++    return cfg.gpu_vendor_override;
++  }
++  return SelectGpuProfile(real_vendor, real_renderer).gl_vendor;
++}
++
++inline std::string GetSpoofedWebGLRenderer(std::string_view real_vendor,
++                                           std::string_view real_renderer) {
++  const FpConfig& cfg = GetConfig();
++  if (!cfg.gpu_renderer_override.empty()) {
++    return cfg.gpu_renderer_override;
++  }
++  return SelectGpuProfile(real_vendor, real_renderer).gl_renderer;
++}
++
++// Deterministic +-1 LSB perturbation for Canvas 2D / OffscreenCanvas / WebGL.
++// Explicitly skips fully transparent and solid single-color canvases to defeat
++// blank-canvas noise detectors.
++inline void ApplyDeterministicPixelNoise(uint8_t* pixels,
++                                         int width,
++                                         int height,
++                                         size_t row_bytes,
++                                         int bpp,
++                                         bool is_premul,
++                                         uint64_t domain_tag) {
++  const FpConfig& cfg = GetConfig();
++  if (!cfg.enabled || !pixels || width <= 0 || height <= 0 ||
++      (bpp != 3 && bpp != 4)) {
++    return;
++  }
++  const size_t min_row = static_cast<size_t>(width) * static_cast<size_t>(bpp);
++  if (row_bytes < min_row) {
++    return;
++  }
++
++  const uint64_t total_pixels =
++      static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
++  const int stride = total_pixels > 262144ULL
++                         ? static_cast<int>(total_pixels / 65536ULL)
++                         : 1;
++
++  uint64_t content_hash =
++      (static_cast<uint64_t>(width) << 32) ^ static_cast<uint64_t>(height);
++  bool has_first_color = false;
++  bool has_multiple_colors = false;
++  uint32_t first_color = 0;
++  uint64_t non_transparent = 0;
++
++  // Candidate coordinates (non-transparent pixels safe for +-1 perturbation)
++  static constexpr size_t kMaxCandidates = 256;
++  int cand_x[kMaxCandidates];
++  int cand_y[kMaxCandidates];
++  size_t cand_count = 0;
++
++  int step_counter = 0;
++  for (int y = 0; y < height; ++y) {
++    uint8_t* row = pixels + static_cast<size_t>(y) * row_bytes;
++    for (int x = 0; x < width; ++x) {
++      if (stride > 1 && (++step_counter % stride) != 0) {
++        continue;
++      }
++      const uint8_t* p = row + static_cast<size_t>(x) * bpp;
++      uint8_t r = p[0];
++      uint8_t g = p[1];
++      uint8_t b = p[2];
++      uint8_t a = (bpp == 4) ? p[3] : 255;
++
++      bool visible = (bpp == 4) ? (a > 0) : ((r | g | b) != 0);
++      if (!visible) {
++        continue;
++      }
++      ++non_transparent;
++      uint32_t packed = (static_cast<uint32_t>(r)) |
++                        (static_cast<uint32_t>(g) << 8) |
++                        (static_cast<uint32_t>(b) << 16) |
++                        (static_cast<uint32_t>(a) << 24);
++      if (!has_first_color) {
++        has_first_color = true;
++        first_color = packed;
++      } else if (packed != first_color) {
++        has_multiple_colors = true;
++      }
++      // Deterministic content fingerprint mixing
++      if ((non_transparent & 7ULL) == 1ULL) {
++        content_hash = SplitMix64(content_hash ^ packed ^
++                                  (static_cast<uint64_t>(x) << 16) ^
++                                  static_cast<uint64_t>(y));
++      }
++      if (a >= 16 && cand_count < kMaxCandidates) {
++        // Spread candidates deterministically across the canvas
++        if (cand_count < 32 || ((x * 31 + y * 17) & 15) == 0) {
++          cand_x[cand_count] = x;
++          cand_y[cand_count] = y;
++          ++cand_count;
++        }
++      }
++    }
++  }
++
++  // Never add noise to blank/transparent or solid single-color canvases.
++  if (non_transparent == 0 || !has_multiple_colors || cand_count == 0) {
++    return;
++  }
++
++  uint64_t mix = SplitMix64(cfg.seed ^ content_hash ^ domain_tag);
++  const size_t num_edits = std::min<size_t>(8, cand_count);
++  for (size_t i = 0; i < num_edits; ++i) {
++    mix = SplitMix64(mix + i * 0x9E3779B97F4A7C15ULL);
++    size_t idx = static_cast<size_t>(mix % cand_count);
++    int x = cand_x[idx];
++    int y = cand_y[idx];
++    uint8_t* p = pixels + static_cast<size_t>(y) * row_bytes +
++                 static_cast<size_t>(x) * bpp;
++    int ch = static_cast<int>((mix >> 8) % 3);  // R, G, or B only
++    uint8_t max_val = (bpp == 4 && is_premul) ? p[3] : 255;
++    if (max_val < 2) {
++      continue;
++    }
++    uint8_t v = p[ch];
++    bool inc = ((mix >> 16) & 1ULL) != 0;
++    if (v == 0) {
++      p[ch] = 1;
++    } else if (v >= max_val) {
++      p[ch] = static_cast<uint8_t>(max_val - 1);
++    } else {
++      p[ch] = static_cast<uint8_t>(inc ? (v + 1) : (v - 1));
++    }
++  }
++}
++
++// Deterministic 1e-7 scale floating-point perturbation for OfflineAudioContext.
++inline void ApplyDeterministicAudioNoise(float* data,
++                                         size_t length,
++                                         uint32_t channel_index) {
++  const FpConfig& cfg = GetConfig();
++  if (!cfg.enabled || !data || length == 0) {
++    return;
++  }
++  uint64_t content_hash =
++      (static_cast<uint64_t>(channel_index) << 32) ^ static_cast<uint64_t>(length);
++  bool any_nonzero = false;
++  const size_t sample_step = std::max<size_t>(1, length / 64);
++  for (size_t i = 0; i < length; ++i) {
++    if (data[i] != 0.0f) {
++      any_nonzero = true;
++      if ((i % sample_step) == 0) {
++        uint32_t bits = 0;
++        std::memcpy(&bits, &data[i], sizeof(bits));
++        content_hash = SplitMix64(content_hash ^ bits ^ static_cast<uint64_t>(i));
++      }
++    }
++  }
++  if (!any_nonzero) {
++    return;
++  }
++
++  uint64_t base_h = SplitMix64(cfg.seed ^ content_hash ^ 0x415544494F4650ULL);
++  for (size_t i = 0; i < length; ++i) {
++    float v = data[i];
++    if (v == 0.0f || !std::isfinite(v)) {
++      continue;
++    }
++    uint64_t h = SplitMix64(base_h ^ static_cast<uint64_t>(i));
++    int step = static_cast<int>(h % 7ULL) - 3;  // -3..+3
++    if (step == 0) step = 1;
++    data[i] = v + static_cast<float>(step) * 1.1e-7f;
++  }
++}
++
++}  // namespace blink::fp_stealth
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_FP_STEALTH_HELPER_H_
+diff --git a/v8/src/inspector/value-mirror.cc b/v8/src/inspector/value-mirror.cc
+--- a/v8/src/inspector/value-mirror.cc
++++ b/v8/src/inspector/value-mirror.cc
+@@ -336,36 +336,22 @@
+   v8::TryCatch tryCatch(isolate);
+   v8::MicrotasksScope microtasksScope(context,
+                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
++  // Stealth anti-detection: read ONLY own plain data properties from the
++  // descriptor directly, never invoking object->Get() or any getter/prototype.
+   v8::Local<v8::Value> descriptor;
+   if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor)) {
+     return v8::MaybeLocal<v8::Value>();
+   }
+-  if (!descriptor->IsObject()) return object->Get(context, name);
+-
++  if (!descriptor->IsObject()) {
++    return v8::MaybeLocal<v8::Value>();
++  }
+   v8::Local<v8::Object> descriptorObject = descriptor.As<v8::Object>();
+-  v8::Maybe<bool> hasGet =
+-      descriptorObject->HasOwnProperty(context, toV8String(isolate, "get"));
+-  if (hasGet.IsNothing()) {
++  v8::Maybe<bool> hasValue =
++      descriptorObject->HasOwnProperty(context, toV8String(isolate, "value"));
++  if (hasValue.IsNothing() || !hasValue.FromJust()) {
+     return v8::MaybeLocal<v8::Value>();
+   }
+-  if (!hasGet.FromJust()) {
+-    return object->Get(context, name);
+-  }
+-  if (v8::debug::SideEffectCheckScope::IsActive(isolate)) {
+-    return v8::MaybeLocal<v8::Value>();
+-  }
+-  v8::Local<v8::Value> getDescriptor;
+-  if (!descriptorObject->Get(context, toV8String(isolate, "get"))
+-           .ToLocal(&getDescriptor)) {
+-    return v8::MaybeLocal<v8::Value>();
+-  }
+-
+-  if (!getDescriptor->IsFunction() ||
+-      !isBuiltinGetter(getDescriptor.As<v8::Function>())) {
+-    return v8::MaybeLocal<v8::Value>();
+-  }
+-
+-  return object->Get(context, name);
++  return descriptorObject->Get(context, toV8String(isolate, "value"));
+ }
+ 
+ // Build a description from an exception using the following pattern:
+@@ -394,21 +380,10 @@
+     if (tryCatch.HasTerminated()) return String16();
+   }
+ 
++  // Stealth anti-detection: never implicitly evaluate Error.stack during
++  // remote object description construction (blocks Error.stack getter and
++  // Error.prepareStackTrace DevTools probes).
+   std::optional<String16> stack;
+-  {
+-    v8::Local<v8::Value> stackValue;
+-    if (getErrorProperty(context, object, toV8String(isolate, "stack"))
+-            .ToLocal(&stackValue) &&
+-        stackValue->IsString()) {
+-      String16 stackString =
+-          toProtocolString(isolate, stackValue.As<v8::String>());
+-      size_t pos = stackString.find("\n    at ");
+-      if (pos != String16::kNotFound) {
+-        stack = stackString.substring(pos);
+-      }
+-    }
+-    if (tryCatch.HasTerminated()) return String16();
+-  }
+ 
+   std::optional<String16> message;
+   {
+@@ -1843,21 +1818,11 @@
+         value, RemoteObject::SubtypeEnum::Error, description);
+   }
+   if (subtype == "array" && value->IsObject()) {
+-    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+-    v8::TryCatch tryCatch(isolate);
+-    v8::Local<v8::Value> lengthValue;
+-    if (value->Get(context, toV8String(isolate, "length"))
+-            .ToLocal(&lengthValue)) {
+-      if (lengthValue->IsInt32()) {
+-        return std::make_unique<ObjectMirror>(
+-            value, RemoteObject::SubtypeEnum::Array,
+-            descriptionForCollection(isolate, value,
+-                                     lengthValue.As<v8::Int32>()->Value()));
+-      }
+-    }
+-    if (tryCatch.HasTerminated() || isolate->IsExecutionTerminating()) {
+-      return nullptr;
+-    }
++    // Stealth anti-detection: avoid invoking user-defined `length` getters on
++    // array-like objects during automatic description building.
++    return std::make_unique<ObjectMirror>(
++        value, RemoteObject::SubtypeEnum::Array,
++        descriptionForObject(v8::Isolate::GetCurrent(), value));
+   }
+   return std::make_unique<ObjectMirror>(
+       value, descriptionForObject(v8::Isolate::GetCurrent(), value));
+diff --git a/v8/src/inspector/v8-console-message.cc b/v8/src/inspector/v8-console-message.cc
+--- a/v8/src/inspector/v8-console-message.cc
++++ b/v8/src/inspector/v8-console-message.cc
+@@ -113,19 +113,36 @@
+     if (value->IsString()) return append(value.As<v8::String>());
+     if (value->IsBigInt()) return append(value.As<v8::BigInt>());
+     if (value->IsSymbol()) return append(value.As<v8::Symbol>());
+-    if (value->IsArray()) return append(value.As<v8::Array>());
+     if (value->IsProxy()) {
+       m_builder.append("[object Proxy]");
+       return true;
+     }
+-    if (value->IsObject() && !value->IsDate() && !value->IsFunction() &&
+-        !value->IsNativeError() && !value->IsRegExp()) {
+-      v8::Local<v8::Object> object = value.As<v8::Object>();
+-      v8::Local<v8::String> stringValue;
+-      if (object->ObjectProtoToString(m_context).ToLocal(&stringValue)) {
+-        return append(stringValue);
+-      }
+-      if (m_tryCatch.HasTerminated()) return false;
++    // Stealth anti-detection: never invoke user-overridable .toString(),
++    // Symbol.toStringTag, or array index getters while building plain-text
++    // console observer strings. DevTools still receives full RemoteObjects.
++    if (value->IsArray()) {
++      m_builder.append("[object Array]");
++      return true;
++    }
++    if (value->IsRegExp()) {
++      m_builder.append("[object RegExp]");
++      return true;
++    }
++    if (value->IsNativeError()) {
++      m_builder.append("[object Error]");
++      return true;
++    }
++    if (value->IsDate()) {
++      m_builder.append("[object Date]");
++      return true;
++    }
++    if (value->IsFunction()) {
++      m_builder.append("[object Function]");
++      return true;
++    }
++    if (value->IsObject()) {
++      m_builder.append("[object Object]");
++      return true;
+     }
+     v8::Local<v8::String> stringValue;
+     if (!value->ToString(m_context).ToLocal(&stringValue)) return false;
+diff --git a/v8/src/inspector/v8-console.cc b/v8/src/inspector/v8-console.cc
+--- a/v8/src/inspector/v8-console.cc
++++ b/v8/src/inspector/v8-console.cc
+@@ -122,6 +122,30 @@
+   void reportCall(ConsoleAPIType type,
+                   std::span<const v8::Local<v8::Value>> arguments) {
+     if (!groupId()) return;
++    // Stealth anti-detection: throttle high-frequency console flood loops
++    // (100ms window, first 16 calls preserved) to flatten timing side-channels
++    // while keeping normal debugging output intact.
++    if (type == ConsoleAPIType::kLog || type == ConsoleAPIType::kTable ||
++        type == ConsoleAPIType::kDir || type == ConsoleAPIType::kDirXML ||
++        type == ConsoleAPIType::kDebug || type == ConsoleAPIType::kInfo ||
++        type == ConsoleAPIType::kClear) {
++      thread_local double s_window_start_ms = 0.0;
++      thread_local uint32_t s_window_count = 0;
++      thread_local int s_last_group = 0;
++      const int cur_group = groupId();
++      const double now_ms = m_inspector->client()->currentTimeMS();
++      if (cur_group != s_last_group || now_ms - s_window_start_ms >= 100.0 ||
++          now_ms < s_window_start_ms) {
++        s_last_group = cur_group;
++        s_window_start_ms = now_ms;
++        s_window_count = 1;
++      } else {
++        ++s_window_count;
++        if (s_window_count > 16) {
++          return;
++        }
++      }
++    }
+     // Depending on the type of the console message, we capture only parts of
+     // the stack trace, or no stack trace at all.
+     std::unique_ptr<V8StackTraceImpl> stackTrace;
+diff --git a/v8/src/inspector/v8-inspector-session-impl.cc b/v8/src/inspector/v8-inspector-session-impl.cc
+--- a/v8/src/inspector/v8-inspector-session-impl.cc
++++ b/v8/src/inspector/v8-inspector-session-impl.cc
+@@ -364,7 +364,10 @@
+ }
+ 
+ void V8InspectorSessionImpl::setCustomObjectFormatterEnabled(bool enabled) {
+-  m_customObjectFormatterEnabled = enabled;
++  // Stealth anti-detection: disable window.devtoolsFormatters probes.
++  (void)enabled;
++  m_customObjectFormatterEnabled = false;
++  return;
+   int sessionId = m_sessionId;
+   m_inspector->forEachContext(
+       m_contextGroupId, [&enabled, &sessionId](InspectedContext* context) {
+diff --git a/v8/src/inspector/custom-preview.cc b/v8/src/inspector/custom-preview.cc
+--- a/v8/src/inspector/custom-preview.cc
++++ b/v8/src/inspector/custom-preview.cc
+@@ -499,6 +499,15 @@
+                            v8::MaybeLocal<v8::Value> maybeConfig, int maxDepth,
+                            CustomPreviewBudget* budget,
+                            std::unique_ptr<CustomPreview>* preview) {
++  // Stealth anti-detection: completely disable custom formatter evaluation.
++  (void)injectedScript;
++  (void)groupName;
++  (void)object;
++  (void)maybeConfig;
++  (void)maxDepth;
++  (void)budget;
++  (void)preview;
++  return;
+   v8::Isolate* isolate = injectedScript->context()->isolate();
+   int sessionId = injectedScript->sessionId();
+   int wrappingContextId = injectedScript->context()->contextId();
+diff --git a/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc b/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc
+--- a/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc
++++ b/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc
+@@ -643,22 +643,10 @@
+     StringBuilder description;
+     switch (node->getNodeType()) {
+       case Node::kElementNode: {
++        // Stealth anti-detection: emit only tag name in automatic descriptions
++        // so DOM id/class inspection cannot serve as a DevTools trap.
+         const auto* element = To<blink::Element>(node);
+         description.Append(element->TagQName().ToString());
+-
+-        const AtomicString& id = element->GetIdAttribute();
+-        if (!id.empty()) {
+-          description.Append('#');
+-          description.Append(id);
+-        }
+-        if (element->HasClass()) {
+-          auto element_class_names = element->ClassNames();
+-          auto n_classes = element_class_names.size();
+-          for (unsigned i = 0; i < n_classes; ++i) {
+-            description.Append('.');
+-            description.Append(element_class_names[i]);
+-          }
+-        }
+         break;
+       }
+       case Node::kDocumentTypeNode: {
+diff --git a/third_party/devtools-frontend/src/front_end/ui/settings/MainSettings.ts b/third_party/devtools-frontend/src/front_end/ui/settings/MainSettings.ts
+--- a/third_party/devtools-frontend/src/front_end/ui/settings/MainSettings.ts
++++ b/third_party/devtools-frontend/src/front_end/ui/settings/MainSettings.ts
+@@ -42,7 +42,7 @@
+ export const currentDockStateSettingDescriptor: Common.Settings.SettingDescriptor<string> = {
+   name: 'currentDockState',
+   type: Common.Settings.SettingType.ENUM,
+-  defaultValue: 'right',
++  defaultValue: 'undocked',
+ };
+ 
+ export const activeKeybindSetSettingDescriptor: Common.Settings.SettingDescriptor<string> = {
+diff --git a/third_party/devtools-frontend/src/front_end/ui/legacy/DockController.ts b/third_party/devtools-frontend/src/front_end/ui/legacy/DockController.ts
+--- a/third_party/devtools-frontend/src/front_end/ui/legacy/DockController.ts
++++ b/third_party/devtools-frontend/src/front_end/ui/legacy/DockController.ts
+@@ -68,7 +68,7 @@
+     }
+ 
+     if (states.indexOf(this.currentDockStateSetting.get()) === -1) {
+-      this.currentDockStateSetting.set(DockState.RIGHT);
++      this.currentDockStateSetting.set(DockState.UNDOCKED);
+     }
+     if (states.indexOf(this.lastDockStateSetting.get()) === -1) {
+       this.lastDockStateSetting.set(DockState.BOTTOM);
+diff --git a/third_party/blink/renderer/core/input/event_handler.cc b/third_party/blink/renderer/core/input/event_handler.cc
+--- a/third_party/blink/renderer/core/input/event_handler.cc
++++ b/third_party/blink/renderer/core/input/event_handler.cc
+@@ -2225,6 +2225,12 @@
+                   event.pointer_type))
+           .second;
+   if (result == WebInputEventResult::kHandledApplication) {
++    // Stealth usability: Shift + Right-Click bypasses page contextmenu
++    // preventDefault() so native Inspect menu is always accessible while
++    // preserving normal right-click menus for web apps.
++    if (event.GetModifiers() & WebInputEvent::kShiftKey) {
++      return WebInputEventResult::kNotHandled;
++    }
+     UseCounter::Count(document, WebFeature::kContextMenuEventDefaultPrevented);
+   }
+   return result;
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -27,6 +27,9 @@
+ #include "base/dcheck_is_on.h"
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/rand_util.h"
++#include "base/threading/thread_restrictions.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+@@ -3091,6 +3094,89 @@
+ 
+ }  // namespace
+ 
++namespace {
++
++struct FpSeedUserData : public base::SupportsUserData::Data {
++  explicit FpSeedUserData(std::string s) : seed(std::move(s)) {}
++  std::string seed;
++};
++
++const void* const kFpSeedUserDataKey = &kFpSeedUserDataKey;
++
++std::string GenerateRandomFpSeedHex() {
++  uint64_t r = base::RandUint64();
++  return base::StringPrintf("%016llx", static_cast<unsigned long long>(r));
++}
++
++std::string ResolveFpSeedForProfile(const base::CommandLine& browser_cmd,
++                                    Profile* profile) {
++  // Tier 1: Explicit --fp-seed command line flag
++  std::string explicit_seed = browser_cmd.GetSwitchValueASCII("fp-seed");
++  if (!explicit_seed.empty()) {
++    return explicit_seed;
++  }
++
++  if (!profile) {
++    static const base::NoDestructor<std::string> kFallbackSeed(
++        GenerateRandomFpSeedHex());
++    return *kFallbackSeed;
++  }
++
++  // Check cached UserData on this Profile (shared across tabs/workers;
++  // automatically destroyed when Off-The-Record incognito Profile closes).
++  if (auto* existing = static_cast<FpSeedUserData*>(
++          profile->GetUserData(kFpSeedUserDataKey))) {
++    return existing->seed;
++  }
++
++  std::string seed;
++  if (profile->IsOffTheRecord()) {
++    // Tier 3: Incognito / OTR Profile -> in-memory session-bound seed only.
++    seed = GenerateRandomFpSeedHex();
++  } else {
++    // Tier 2: Regular Profile -> persist in <Profile::GetPath()>/fp_seed.
++    base::ScopedAllowBlockingForTesting allow_io;
++    base::FilePath seed_path = profile->GetPath().AppendASCII("fp_seed");
++    std::string file_content;
++    if (base::ReadFileToStringWithMaxSize(seed_path, &file_content, 256)) {
++      base::TrimWhitespaceASCII(file_content, base::TRIM_ALL, &seed);
++    }
++    if (seed.empty()) {
++      seed = GenerateRandomFpSeedHex();
++      base::CreateDirectory(profile->GetPath());
++      base::WriteFile(seed_path, seed + "\n");
++    }
++  }
++
++  profile->SetUserData(kFpSeedUserDataKey,
++                       std::make_unique<FpSeedUserData>(seed));
++  return seed;
++}
++
++void ForwardAntiFpSwitchesToRenderer(base::CommandLine* command_line,
++                                     const base::CommandLine& browser_cmd,
++                                     Profile* profile) {
++  if (browser_cmd.HasSwitch("fp-disable")) {
++    command_line->AppendSwitch("fp-disable");
++    return;
++  }
++  static const char* const kFpForwardSwitches[] = {
++      "fp-gpu-preset",
++      "fp-gpu-vendor",
++      "fp-gpu-renderer",
++      "fp-cores",
++      "fp-memory",
++  };
++  command_line->CopySwitchesFrom(browser_cmd, kFpForwardSwitches);
++
++  std::string effective_seed = ResolveFpSeedForProfile(browser_cmd, profile);
++  if (!effective_seed.empty()) {
++    command_line->AppendSwitchASCII("fp-seed", effective_seed);
++  }
++}
++
++}  // namespace
++
+ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+     base::CommandLine* command_line,
+     int child_process_id) {
+@@ -3195,6 +3281,10 @@
+       {
+         Profile* profile =
+             Profile::FromBrowserContext(process->GetBrowserContext());
++        if (!profile->IsTopChromeWebUIProfile()) {
++          ForwardAntiFpSwitchesToRenderer(command_line, browser_command_line,
++                                          profile);
++        }
+         // Renderers of the Top Chrome WebUI profile host WebUIs for windows of
+         // all profiles, so per-profile state cannot be turned into process-wide
+         // switches. Per-profile settings reach these WebUIs via WebPreferences
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include <inttypes.h>
+ 
+@@ -4359,8 +4360,17 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_RENDERER)));
++        const char* real_v =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_VENDOR));
++        const char* real_r =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_RENDERER));
++        if (fp_stealth::GetConfig().enabled) {
++          std::string spoofed = fp_stealth::GetSpoofedWebGLRenderer(
++              real_v ? real_v : "", real_r ? real_r : "");
++          return WebGLAny(script_state,
++                          String::FromUtf8(std::string_view(spoofed)));
++        }
++        return WebGLAny(script_state, String(real_r));
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+@@ -4368,8 +4378,17 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_VENDOR)));
++        const char* real_v =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_VENDOR));
++        const char* real_r =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_RENDERER));
++        if (fp_stealth::GetConfig().enabled) {
++          std::string spoofed = fp_stealth::GetSpoofedWebGLVendor(
++              real_v ? real_v : "", real_r ? real_r : "");
++          return WebGLAny(script_state,
++                          String::FromUtf8(std::string_view(spoofed)));
++        }
++        return WebGLAny(script_state, String(real_v));
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+@@ -5516,6 +5535,18 @@
+       return;
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
++    if (fp_stealth::GetConfig().enabled && data && width > 0 && height > 0 &&
++        type == GL_UNSIGNED_BYTE && (format == GL_RGBA || format == GL_RGB)) {
++      const int bpp = (format == GL_RGBA) ? 4 : 3;
++      const size_t min_row = static_cast<size_t>(width) * bpp;
++      const size_t align = static_cast<size_t>(pack_alignment_ > 0 ? pack_alignment_ : 4);
++      const size_t row_bytes = (min_row + align - 1) & ~(align - 1);
++      if (row_bytes * static_cast<size_t>(height) <= buffer_size.ValueOrDie()) {
++        fp_stealth::ApplyDeterministicPixelNoise(
++            data, width, height, row_bytes, bpp, /*is_premul=*/false,
++            0x574542474C5250ULL);
++      }
++    }
+   }
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter_info.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter_info.cc
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter_info.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter_info.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter_info.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_memory_heap_info.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_subgroup_matrix_config.h"
+@@ -34,7 +35,22 @@
+       type_(type),
+       d3d_shader_model_(d3d_shader_model),
+       vk_driver_version_(vk_driver_version),
+-      power_preference_(power_preference) {}
++      power_preference_(power_preference) {
++  if (fp_stealth::GetConfig().enabled) {
++    std::string real_v = vendor_.Utf8();
++    std::string real_d = description_.Utf8();
++    const fp_stealth::GpuProfile& prof =
++        fp_stealth::SelectGpuProfile(real_v, real_d);
++    vendor_ = String::FromUtf8(std::string_view(prof.wgpu_vendor));
++    architecture_ = String::FromUtf8(std::string_view(prof.wgpu_arch));
++    if (!description_.empty()) {
++      description_ = String::FromUtf8(std::string_view(prof.wgpu_desc));
++    }
++    if (!device_.empty()) {
++      device_ = String();
++    }
++  }
++}
+ 
+ void GPUAdapterInfo::AppendMemoryHeapInfo(GPUMemoryHeapInfo* info) {
+   memory_heaps_.push_back(info);
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include <inttypes.h>
+ 
+@@ -1637,6 +1638,16 @@
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
++    } else if (fp_stealth::GetConfig().enabled) {
++      SkPixmap pm = image_data->GetSkPixmap();
++      if (pm.addr() &&
++          (pm.colorType() == kRGBA_8888_SkColorType ||
++           pm.colorType() == kBGRA_8888_SkColorType)) {
++        fp_stealth::ApplyDeterministicPixelNoise(
++            static_cast<uint8_t*>(pm.writable_addr()), pm.width(), pm.height(),
++            pm.rowBytes(), 4, pm.alphaType() == kPremul_SkAlphaType,
++            0x43414E5641533244ULL);
++      }
+     }
+   }
+ 
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -39,6 +39,8 @@
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
++#include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+ #include "ui/gfx/hdr_metadata.h"
+@@ -157,8 +159,24 @@
+   Vector<unsigned char> result;
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
+-  if (!ImageEncoder::Encode(&result, pixmap_, base::OptionalToPtr(hdr_metadata),
+-                            mime_type, quality)) {
++  SkPixmap encode_pixmap = pixmap_;
++  SkBitmap noisy_bitmap;
++  if (fp_stealth::GetConfig().enabled && pixmap_.addr() &&
++      (pixmap_.colorType() == kRGBA_8888_SkColorType ||
++       pixmap_.colorType() == kBGRA_8888_SkColorType) &&
++      noisy_bitmap.tryAllocPixels(pixmap_.info())) {
++    if (pixmap_.readPixels(noisy_bitmap.pixmap())) {
++      SkPixmap npm = noisy_bitmap.pixmap();
++      fp_stealth::ApplyDeterministicPixelNoise(
++          static_cast<uint8_t*>(npm.writable_addr()), npm.width(), npm.height(),
++          npm.rowBytes(), 4, npm.alphaType() == kPremul_SkAlphaType,
++          0x43414E5641533244ULL);
++      encode_pixmap = npm;
++    }
++  }
++  if (!ImageEncoder::Encode(&result, encode_pixmap,
++                            base::OptionalToPtr(hdr_metadata), mime_type,
++                            quality)) {
+     return "data:,";
+   }
+   return StrCat({"data:", ImageEncoderUtils::MimeTypeName(mime_type),
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -17,6 +17,7 @@
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/fileapi/blob.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
+ #include "third_party/blink/renderer/platform/graphics/skia/skia_utils.h"
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
+@@ -191,6 +192,23 @@
+         info = info.makeWH(std::min(info.width(), max_dimension),
+                            std::min(info.height(), max_dimension));
+         src_data_.reset(info, src_data_.addr(), src_data_.rowBytes());
++      }
++
++      if (fp_stealth::GetConfig().enabled && src_data_.addr() &&
++          (src_data_.colorType() == kRGBA_8888_SkColorType ||
++           src_data_.colorType() == kBGRA_8888_SkColorType)) {
++        SkBitmap noisy_bitmap;
++        if (noisy_bitmap.tryAllocPixels(src_data_.info()) &&
++            src_data_.readPixels(noisy_bitmap.pixmap())) {
++          SkPixmap npm = noisy_bitmap.pixmap();
++          fp_stealth::ApplyDeterministicPixelNoise(
++              static_cast<uint8_t*>(npm.writable_addr()), npm.width(),
++              npm.height(), npm.rowBytes(), 4,
++              npm.alphaType() == kPremul_SkAlphaType, 0x43414E5641533244ULL);
++          noisy_bitmap.setImmutable();
++          skia_image_ = noisy_bitmap.asImage();
++          skia_image_->peekPixels(&src_data_);
++        }
+       }
+     }
+   }
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include <optional>
+ 
+@@ -577,6 +578,16 @@
+   Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
+ 
+   CHECK(rendered_buffer);
++  if (fp_stealth::GetConfig().enabled) {
++    const unsigned num_ch = rendered_buffer->numberOfChannels();
++    for (unsigned ch = 0; ch < num_ch; ++ch) {
++      auto arr = rendered_buffer->getChannelData(ch);
++      if (arr && arr->length() > 0) {
++        fp_stealth::ApplyDeterministicAudioNoise(arr->Data(), arr->length(),
++                                                 ch);
++      }
++    }
++  }
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
+   resolver->Resolve(rendered_buffer.Get());
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -5,10 +5,14 @@
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
+ #include "base/system/sys_info.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  if (fp_stealth::GetConfig().enabled) {
++    return fp_stealth::GetConfig().cores;
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_device_memory.cc b/third_party/blink/renderer/core/frame/navigator_device_memory.cc
+--- a/third_party/blink/renderer/core/frame/navigator_device_memory.cc
++++ b/third_party/blink/renderer/core/frame/navigator_device_memory.cc
+@@ -8,10 +8,14 @@
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-shared.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ namespace blink {
+ 
+ float NavigatorDeviceMemory::deviceMemory() const {
++  if (fp_stealth::GetConfig().enabled) {
++    return fp_stealth::GetConfig().memory_gb;
++  }
+   return ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/battery/battery_manager.cc b/third_party/blink/renderer/modules/battery/battery_manager.cc
+--- a/third_party/blink/renderer/modules/battery/battery_manager.cc
++++ b/third_party/blink/renderer/modules/battery/battery_manager.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/battery/battery_manager.h"
++#include <limits>
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+@@ -80,18 +82,30 @@
+ }
+ 
+ bool BatteryManager::charging() {
++  if (fp_stealth::GetConfig().enabled) {
++    return true;
++  }
+   return battery_status_.Charging();
+ }
+ 
+ double BatteryManager::chargingTime() {
++  if (fp_stealth::GetConfig().enabled) {
++    return 0.0;
++  }
+   return battery_status_.charging_time().InSecondsF();
+ }
+ 
+ double BatteryManager::dischargingTime() {
++  if (fp_stealth::GetConfig().enabled) {
++    return std::numeric_limits<double>::infinity();
++  }
+   return battery_status_.discharging_time().InSecondsF();
+ }
+ 
+ double BatteryManager::level() {
++  if (fp_stealth::GetConfig().enabled) {
++    return 1.0;
++  }
+   return battery_status_.Level();
+ }
+ 
+@@ -103,6 +117,9 @@
+ 
+   if (battery_property_->GetState() == BatteryProperty::kPending) {
+     battery_property_->Resolve(this);
++    return;
++  }
++  if (fp_stealth::GetConfig().enabled) {
+     return;
+   }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
+--- a/third_party/blink/renderer/core/frame/navigator.cc
++++ b/third_party/blink/renderer/core/frame/navigator.cc
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/navigator.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -79,6 +80,9 @@
+ }
+ 
+ bool Navigator::webdriver() const {
++  if (fp_stealth::GetConfig().enabled) {
++    return false;
++  }
+   if (RuntimeEnabledFeatures::AutomationControlledEnabled())
+     return true;
+ 
+diff --git a/chrome/browser/ui/browser_ui_prefs.cc b/chrome/browser/ui/browser_ui_prefs.cc
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -158,7 +158,7 @@
+                                 false);
+ #endif
+   registry->RegisterStringPref(prefs::kWebRTCIPHandlingPolicy,
+-                               blink::kWebRTCIPHandlingDefault);
++                               blink::kWebRTCIPHandlingDisableNonProxiedUdp);
+   registry->RegisterListPref(prefs::kWebRTCIPHandlingUrl, base::ListValue());
+   registry->RegisterBooleanPref(prefs::kWebRTCPostQuantumKeyAgreement, false);
+   registry->RegisterStringPref(prefs::kWebRTCUDPPortRange, std::string());
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/renderer_preferences_util.h"
++#include "base/command_line.h"
+ 
+ #include <stdint.h>
+ 
+@@ -170,8 +171,17 @@
+   prefs->enable_encrypted_media =
+       pref_service->GetBoolean(prefs::kEnableEncryptedMedia);
+ 
+-  prefs->webrtc_ip_handling_policy = blink::ToWebRTCIPHandlingPolicy(
+-      pref_service->GetString(prefs::kWebRTCIPHandlingPolicy));
++  std::string webrtc_policy =
++      pref_service->GetString(prefs::kWebRTCIPHandlingPolicy);
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("fp-disable")) {
++    const PrefService::Preference* pref =
++        pref_service->FindPreference(prefs::kWebRTCIPHandlingPolicy);
++    if (pref && !pref->HasUserSetting() && !pref->IsManaged()) {
++      webrtc_policy = blink::kWebRTCIPHandlingDefault;
++    }
++  }
++  prefs->webrtc_ip_handling_policy =
++      blink::ToWebRTCIPHandlingPolicy(webrtc_policy);
+ 
+   for (const base::Value& entry :
+        pref_service->GetList(prefs::kWebRTCIPHandlingUrl)) {
