@@ -1,0 +1,212 @@
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -176,10 +176,13 @@
+ }
+ 
+ const std::string& GetWindowsPlatformVersion() {
+-  if (base::win::GetVersion() < base::win::Version::WIN10) {
+-    return GetLegacyWindowsPlatformVersion();
+-  }
+-  return GetUniversalApiContractVersion();
++  static const base::NoDestructor<std::string> kWin11PlatformVersion("15.0.0");
++  if (false) {
++    return base::win::GetVersion() < base::win::Version::WIN10
++               ? GetLegacyWindowsPlatformVersion()
++               : GetUniversalApiContractVersion();
++  }
++  return *kWin11PlatformVersion;
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+@@ -191,10 +194,7 @@
+   int major_version_number;
+   bool parse_result = base::StringToInt(major_version, &major_version_number);
+   DCHECK(parse_result);
+-  std::optional<std::string> brand;
+-#if !BUILDFLAG(CHROMIUM_BRANDING)
+-  brand = version_info::GetProductName();
+-#endif
++  std::optional<std::string> brand = "Google Chrome";
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+@@ -812,11 +812,13 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
++  (void)os_version;
++  constexpr char kSpoofedWinOsVersion[] = "10.0";
+   if (!cpu_type.empty()) {
+-    base::StringAppendF(&os_cpu, "Windows NT %s; %s", os_version.c_str(),
++    base::StringAppendF(&os_cpu, "Windows NT %s; %s", kSpoofedWinOsVersion,
+                         cpu_type.c_str());
+   } else {
+-    base::StringAppendF(&os_cpu, "Windows NT %s", os_version.c_str());
++    base::StringAppendF(&os_cpu, "Windows NT %s", kSpoofedWinOsVersion);
+   }
+ #else
+   base::StringAppendF(&os_cpu,
+diff --git a/chrome/browser/ui/startup/google_api_keys_infobar_delegate.cc b/chrome/browser/ui/startup/google_api_keys_infobar_delegate.cc
+--- a/chrome/browser/ui/startup/google_api_keys_infobar_delegate.cc
++++ b/chrome/browser/ui/startup/google_api_keys_infobar_delegate.cc
+@@ -18,10 +18,7 @@
+ // static
+ void GoogleApiKeysInfoBarDelegate::Create(
+     infobars::ContentInfoBarManager* infobar_manager) {
+-  infobar_manager->AddInfoBar(CreateConfirmInfoBar(
+-      ConfirmInfoBarCreationAllowlist::GetPassKeyForMigration(),
+-      base::WrapUnique<ConfirmInfoBarDelegate>(
+-          new GoogleApiKeysInfoBarDelegate())));
++  (void)infobar_manager;
+ }
+ 
+ GoogleApiKeysInfoBarDelegate::GoogleApiKeysInfoBarDelegate() = default;
+diff --git a/v8/src/debug/debug.cc b/v8/src/debug/debug.cc
+--- a/v8/src/debug/debug.cc
++++ b/v8/src/debug/debug.cc
+@@ -3226,6 +3226,12 @@
+ bool Debug::HandleDebugBreak(IgnoreBreakMode ignore_break_mode,
+                              v8::debug::BreakReasons break_reasons) {
+   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
++  // Stealth anti-detection: ignore JS `debugger;` statements while preserving
++  // manual breakpoints, stepping, pause button, and OOM breaks.
++  if (break_reasons ==
++      v8::debug::BreakReasons({v8::debug::BreakReason::kDebuggerStatement})) {
++    return false;
++  }
+   // Ignore debug break during bootstrapping.
+   if (isolate_->bootstrapper()->IsActive()) return false;
+   // Just continue if breaks are disabled.
+diff --git a/v8/src/inspector/v8-console-message.cc b/v8/src/inspector/v8-console-message.cc
+--- a/v8/src/inspector/v8-console-message.cc
++++ b/v8/src/inspector/v8-console-message.cc
+@@ -266,6 +266,9 @@
+ std::unique_ptr<protocol::Array<protocol::Runtime::RemoteObject>>
+ V8ConsoleMessage::wrapArguments(V8InspectorSessionImpl* session,
+                                 bool generatePreview) const {
++  // Stealth anti-detection: suppress implicit console previews & console.table
++  // auto-evaluation so page getters / Error.stack / DOM id traps are not fired.
++  generatePreview = false;
+   V8InspectorImpl* inspector = session->inspector();
+   int contextGroupId = session->contextGroupId();
+   int contextId = m_contextId;
+@@ -332,6 +335,7 @@
+ void V8ConsoleMessage::reportToFrontend(protocol::Runtime::Frontend* frontend,
+                                         V8InspectorSessionImpl* session,
+                                         bool generatePreview) const {
++  generatePreview = false;
+   int contextGroupId = session->contextGroupId();
+   V8InspectorImpl* inspector = session->inspector();
+   // Protect against reentrant debugger calls via interrupts.
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -1701,31 +1701,9 @@
+     return 0;
+   }
+ 
+-  LocalFrame* frame = GetFrame();
+-
+-  // FencedFrames should return innerHeight to prevent passing
+-  // arbitrary data through the window height.
+-  if (frame->IsInFencedFrameTree()) {
+-    return innerHeight();
+-  }
+-
+-  Page* page = frame->GetPage();
+-  if (!page) {
+-    return 0;
+-  }
+-
+-  ChromeClient& chrome_client = page->GetChromeClient();
+-  if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+-    return static_cast<int>(
+-        lroundf(chrome_client.RootWindowRect(*frame).height() *
+-                chrome_client.GetScreenInfo(*frame).device_scale_factor));
+-  }
+-  int height = chrome_client.RootWindowRect(*frame).height();
+-  if (document() && document()->TextScaleMetaTagPresent()) {
+-    height = static_cast<int>(lroundf(
+-        height * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+-  }
+-  return height;
++  // Stealth anti-detection: return innerHeight to flatten docked DevTools
++  // outerHeight - innerHeight dimension delta.
++  return innerHeight();
+ }
+ 
+ int LocalDOMWindow::outerWidth() const {
+@@ -1733,31 +1711,9 @@
+     return 0;
+   }
+ 
+-  LocalFrame* frame = GetFrame();
+-
+-  // FencedFrames should return innerWidth to prevent passing
+-  // arbitrary data through the window width.
+-  if (frame->IsInFencedFrameTree()) {
+-    return innerWidth();
+-  }
+-
+-  Page* page = frame->GetPage();
+-  if (!page) {
+-    return 0;
+-  }
+-
+-  ChromeClient& chrome_client = page->GetChromeClient();
+-  if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+-    return static_cast<int>(
+-        lroundf(chrome_client.RootWindowRect(*frame).width() *
+-                chrome_client.GetScreenInfo(*frame).device_scale_factor));
+-  }
+-  int width = chrome_client.RootWindowRect(*frame).width();
+-  if (document() && document()->TextScaleMetaTagPresent()) {
+-    width = static_cast<int>(lroundf(
+-        width * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+-  }
+-  return width;
++  // Stealth anti-detection: return innerWidth to flatten docked DevTools
++  // outerWidth - innerWidth dimension delta.
++  return innerWidth();
+ }
+ 
+ gfx::Size LocalDOMWindow::GetViewportSize() const {
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -363,6 +363,14 @@
+ bool BrowserCommandController::IsReservedCommandOrKey(
+     int command_id,
+     const input::NativeWebKeyboardEvent& event) {
++  // Stealth anti-detection: always reserve DevTools shortcuts (F12,
++  // Ctrl+Shift+I/J/C) so web pages cannot suppress them via preventDefault().
++  if (command_id == IDC_DEV_TOOLS || command_id == IDC_DEV_TOOLS_CONSOLE ||
++      command_id == IDC_DEV_TOOLS_INSPECT ||
++      command_id == IDC_DEV_TOOLS_TOGGLE) {
++    return true;
++  }
++
+   // In Apps mode, no keys are reserved.
+   if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
+diff --git a/third_party/devtools-frontend/src/front_end/core/sdk/SDKSettings.ts b/third_party/devtools-frontend/src/front_end/core/sdk/SDKSettings.ts
+--- a/third_party/devtools-frontend/src/front_end/core/sdk/SDKSettings.ts
++++ b/third_party/devtools-frontend/src/front_end/core/sdk/SDKSettings.ts
+@@ -10,14 +10,14 @@
+ export const jsSourceMapsEnabledSettingDescriptor: Common.Settings.SettingDescriptor<boolean> = {
+   name: 'js-source-maps-enabled',
+   type: Common.Settings.SettingType.BOOLEAN,
+-  defaultValue: true,
++  defaultValue: false,
+   storageType: Common.Settings.SettingStorageType.SYNCED,
+ };
+ 
+ export const cssSourceMapsEnabledSettingDescriptor: Common.Settings.SettingDescriptor<boolean> = {
+   name: 'css-source-maps-enabled',
+   type: Common.Settings.SettingType.BOOLEAN,
+-  defaultValue: true,
++  defaultValue: false,
+   storageType: Common.Settings.SettingStorageType.SYNCED,
+ };
+ 

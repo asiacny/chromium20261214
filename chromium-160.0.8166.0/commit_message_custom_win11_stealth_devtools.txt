@@ -1,0 +1,1 @@
+Win11 Google Chrome UA/Client-Hints spoofing, F12 DevTools anti-detection (ignore debugger; statement, suppress console implicit previews, flatten outerWidth/outerHeight, reserve F12/Ctrl+Shift+I/J/C shortcuts, disable default SourceMaps auto-fetch), and suppress missing Google API keys infobar for Win7 SP1 x64 Chromium 160.0.8166.0    2026-12-15    custom_win11_stealth_devtools
