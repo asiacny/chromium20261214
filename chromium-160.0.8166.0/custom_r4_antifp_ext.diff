@@ -1,0 +1,363 @@
+diff --git a/third_party/blink/renderer/platform/fp_stealth_helper.h b/third_party/blink/renderer/platform/fp_stealth_helper.h
+--- a/third_party/blink/renderer/platform/fp_stealth_helper.h
++++ b/third_party/blink/renderer/platform/fp_stealth_helper.h
+@@ -41,6 +41,14 @@
+   std::string gpu_renderer_override;
+   unsigned cores = 8;
+   float memory_gb = 8.0f;
++  std::string timezone_override;
++  int screen_width = 0;
++  int screen_height = 0;
++  std::string lang_override;
++
++  bool HasScreenOverride() const {
++    return enabled && screen_width >= 320 && screen_height >= 240;
++  }
+ };
+ 
+ inline const FpConfig& GetConfig() {
+@@ -87,6 +95,23 @@
+     if (!mem_str.empty() && base::StringToDouble(mem_str, &parsed_mem) &&
+         parsed_mem >= 0.25 && parsed_mem <= 64.0) {
+       cfg.memory_gb = static_cast<float>(parsed_mem);
++    }
++
++    cfg.timezone_override = cmd->GetSwitchValueASCII("fp-timezone");
++    cfg.lang_override = cmd->GetSwitchValueASCII("fp-lang");
++
++    std::string scr_str = cmd->GetSwitchValueASCII("fp-screen");
++    if (!scr_str.empty()) {
++      size_t sep = scr_str.find_first_of("xX*,");
++      if (sep != std::string::npos) {
++        int w = 0, h = 0;
++        if (base::StringToInt(scr_str.substr(0, sep), &w) &&
++            base::StringToInt(scr_str.substr(sep + 1), &h) &&
++            w >= 320 && w <= 7680 && h >= 240 && h <= 4320) {
++          cfg.screen_width = w;
++          cfg.screen_height = h;
++        }
++      }
+     }
+     return cfg;
+   }();
+@@ -223,6 +248,34 @@
+   return SelectGpuProfile(real_vendor, real_renderer).gl_renderer;
+ }
+ 
++struct WebGLCaps {
++  int max_texture_size;
++  int max_cube_map_texture_size;
++  int max_renderbuffer_size;
++  int max_viewport_dim;
++  int max_vertex_attribs;
++  int max_texture_image_units;
++  int max_vertex_texture_image_units;
++  int max_combined_texture_image_units;
++  int max_vertex_uniform_vectors;
++  int max_fragment_uniform_vectors;
++  int max_varying_vectors;
++};
++
++inline WebGLCaps GetAlignedWebGLCaps(std::string_view real_vendor,
++                                     std::string_view real_renderer) {
++  const GpuProfile& prof = SelectGpuProfile(real_vendor, real_renderer);
++  std::string_view fam(prof.wgpu_vendor);
++  if (fam == "amd") {
++    return {16384, 16384, 16384, 16384, 16, 16, 16, 32, 4096, 1024, 30};
++  }
++  if (fam == "intel") {
++    return {16384, 16384, 16384, 16384, 16, 16, 16, 32, 4096, 1024, 30};
++  }
++  // NVIDIA Win11 D3D11 ANGLE standard caps
++  return {16384, 16384, 16384, 32767, 16, 16, 16, 32, 4096, 1024, 30};
++}
++
+ // Deterministic +-1 LSB perturbation for Canvas 2D / OffscreenCanvas / WebGL.
+ // Explicitly skips fully transparent and solid single-color canvases to defeat
+ // blank-canvas noise detectors.
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -3166,6 +3166,9 @@
+       "fp-gpu-renderer",
+       "fp-cores",
+       "fp-memory",
++      "fp-timezone",
++      "fp-screen",
++      "fp-lang",
+   };
+   command_line->CopySwitchesFrom(browser_cmd, kFpForwardSwitches);
+ 
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/timezone/timezone_controller.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+@@ -96,6 +97,17 @@
+ 
+ TimeZoneController::TimeZoneController() {
+   DCHECK(IsMainThread());
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.enabled && !fp_cfg.timezone_override.empty()) {
++    std::unique_ptr<icu::TimeZone> tz(icu::TimeZone::createTimeZone(
++        icu::UnicodeString(fp_cfg.timezone_override.c_str(), -1, US_INV)));
++    if (tz && *tz != icu::TimeZone::getUnknown()) {
++      icu::TimeZone::adoptDefault(tz.release());
++      base::AutoLock locker(lock_);
++      override_timezone_id_ =
++          String::FromUtf8(std::string_view(fp_cfg.timezone_override));
++    }
++  }
+   if (!base::FeatureList::IsEnabled(kLazyBlinkTimezoneInit)) {
+     host_timezone_id_ = GetCurrentTimezoneId();
+   }
+@@ -117,6 +129,11 @@
+   Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
+       monitor.BindNewPipeAndPassReceiver());
+   monitor->AddClient(instance().receiver_.BindNewPipeAndPassRemote());
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.enabled && !fp_cfg.timezone_override.empty()) {
++    SetIcuTimeZoneAndNotifyV8(
++        String::FromUtf8(std::string_view(fp_cfg.timezone_override)));
++  }
+ }
+ 
+ // static
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -27,6 +27,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/screen.h"
++#include <algorithm>
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+@@ -90,12 +92,20 @@
+ int Screen::height() const {
+   if (!DomWindow())
+     return 0;
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.HasScreenOverride()) {
++    return fp_cfg.screen_height;
++  }
+   return GetRect(/*available=*/false).height();
+ }
+ 
+ int Screen::width() const {
+   if (!DomWindow())
+     return 0;
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.HasScreenOverride()) {
++    return fp_cfg.screen_width;
++  }
+   return GetRect(/*available=*/false).width();
+ }
+ 
+@@ -121,24 +131,38 @@
+ int Screen::availLeft() const {
+   if (!DomWindow())
+     return 0;
++  if (fp_stealth::GetConfig().HasScreenOverride()) {
++    return 0;
++  }
+   return GetRect(/*available=*/true).x();
+ }
+ 
+ int Screen::availTop() const {
+   if (!DomWindow())
+     return 0;
++  if (fp_stealth::GetConfig().HasScreenOverride()) {
++    return 0;
++  }
+   return GetRect(/*available=*/true).y();
+ }
+ 
+ int Screen::availHeight() const {
+   if (!DomWindow())
+     return 0;
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.HasScreenOverride()) {
++    return std::max(1, fp_cfg.screen_height - 40);
++  }
+   return GetRect(/*available=*/true).height();
+ }
+ 
+ int Screen::availWidth() const {
+   if (!DomWindow())
+     return 0;
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.HasScreenOverride()) {
++    return fp_cfg.screen_width;
++  }
+   return GetRect(/*available=*/true).width();
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_language.cc b/third_party/blink/renderer/core/frame/navigator_language.cc
+--- a/third_party/blink/renderer/core/frame/navigator_language.cc
++++ b/third_party/blink/renderer/core/frame/navigator_language.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_language.h"
++#include "third_party/blink/renderer/platform/fp_stealth_helper.h"
+ 
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/platform/language.h"
+@@ -75,6 +76,16 @@
+     return;
+   }
+ 
++  const auto& fp_cfg = fp_stealth::GetConfig();
++  if (fp_cfg.enabled && !fp_cfg.lang_override.empty()) {
++    if (languages_dirty_ || languages_.empty()) {
++      languages_ = ParseAndSanitize(
++          String::FromUtf8(std::string_view(fp_cfg.lang_override)));
++      languages_dirty_ = false;
++    }
++    return;
++  }
++
+   if (languages_dirty_) {
+     languages_ = ParseAndSanitize(GetAcceptLanguages());
+     languages_dirty_ = false;
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -103,6 +103,13 @@
+ 
+ std::string GetLanguageListForProfile(Profile* profile,
+                                       const std::string& language_list) {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && !cmd->HasSwitch("fp-disable")) {
++    std::string fp_lang = cmd->GetSwitchValueASCII("fp-lang");
++    if (!fp_lang.empty()) {
++      return language::GetLanguagesWithMaxCount(fp_lang);
++    }
++  }
+   return language::GetLanguagesWithMaxCount(
+       profile->IsOffTheRecord()
+           ? language::GetIncognitoLanguageList(language_list)
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -4230,27 +4230,65 @@
+     case GL_LINE_WIDTH:
+       return GetFloatParameter(script_state, pname);
+     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
++    case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
++    case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
++    case GL_MAX_RENDERBUFFER_SIZE:
++    case GL_MAX_TEXTURE_IMAGE_UNITS:
++    case GL_MAX_TEXTURE_SIZE:
++    case GL_MAX_VARYING_VECTORS:
++    case GL_MAX_VERTEX_ATTRIBS:
++    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
++    case GL_MAX_VERTEX_UNIFORM_VECTORS: {
++      if (fp_stealth::GetConfig().enabled) {
++        const char* rv =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_VENDOR));
++        const char* rr =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_RENDERER));
++        const fp_stealth::WebGLCaps caps = fp_stealth::GetAlignedWebGLCaps(
++            rv ? rv : "", rr ? rr : "");
++        GLint val = 0;
++        switch (pname) {
++          case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
++            val = caps.max_combined_texture_image_units; break;
++          case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
++            val = caps.max_cube_map_texture_size; break;
++          case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
++            val = caps.max_fragment_uniform_vectors; break;
++          case GL_MAX_RENDERBUFFER_SIZE:
++            val = caps.max_renderbuffer_size; break;
++          case GL_MAX_TEXTURE_IMAGE_UNITS:
++            val = caps.max_texture_image_units; break;
++          case GL_MAX_TEXTURE_SIZE:
++            val = caps.max_texture_size; break;
++          case GL_MAX_VARYING_VECTORS:
++            val = caps.max_varying_vectors; break;
++          case GL_MAX_VERTEX_ATTRIBS:
++            val = caps.max_vertex_attribs; break;
++          case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
++            val = caps.max_vertex_texture_image_units; break;
++          case GL_MAX_VERTEX_UNIFORM_VECTORS:
++            val = caps.max_vertex_uniform_vectors; break;
++          default: break;
++        }
++        return WebGLAny(script_state, val);
++      }
+       return GetIntParameter(script_state, pname);
+-    case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_RENDERBUFFER_SIZE:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_TEXTURE_IMAGE_UNITS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_TEXTURE_SIZE:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_VARYING_VECTORS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_VERTEX_ATTRIBS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_VERTEX_UNIFORM_VECTORS:
+-      return GetIntParameter(script_state, pname);
+-    case GL_MAX_VIEWPORT_DIMS:
++    }
++    case GL_MAX_VIEWPORT_DIMS: {
++      if (fp_stealth::GetConfig().enabled) {
++        const char* rv =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_VENDOR));
++        const char* rr =
++            reinterpret_cast<const char*>(ContextGL()->GetString(GL_RENDERER));
++        const fp_stealth::WebGLCaps caps = fp_stealth::GetAlignedWebGLCaps(
++            rv ? rv : "", rr ? rr : "");
++        std::array<GLint, 2> dims = {caps.max_viewport_dim,
++                                     caps.max_viewport_dim};
++        return WebGLAny(script_state,
++                        DOMInt32Array::Create(base::span(dims)));
++      }
+       return GetWebGLIntArrayParameter(script_state, pname);
++    }
+     case GL_PACK_ALIGNMENT:
+       return GetIntParameter(script_state, pname);
+     case GL_POLYGON_OFFSET_FACTOR:
+diff --git a/chrome/tools/build/win/create_installer_archive.py b/chrome/tools/build/win/create_installer_archive.py
+--- a/chrome/tools/build/win/create_installer_archive.py
++++ b/chrome/tools/build/win/create_installer_archive.py
+@@ -77,7 +77,7 @@
+         'a',
+         '-t7z',
+     ]
+-    if fast:
++    if False and fast:
+         cmd.append('-mx1')
+     else:
+         cmd.extend(
+@@ -350,6 +350,14 @@
+         A tuple of the names of the compressed and uncompressed archive files,
+         in that order.
+     """
++    # Trim locales in staging dir to keep ONLY en-US, zh-CN, zh-TW
++    keep_locales = {'en-us.pak', 'zh-cn.pak', 'zh-tw.pak'}
++    for _root, _dirs, _files in os.walk(os.path.join(staging_dir, CHROME_DIR)):
++        if os.path.basename(_root).lower() == 'locales':
++            for _fn in _files:
++                if _fn.lower() not in keep_locales:
++                    os.remove(os.path.join(_root, _fn))
++
+     # First create an uncompressed archive file for the current build
+     # (chrome.7z)
+     lzma_exec = GetLZMAExec(options.build_dir)

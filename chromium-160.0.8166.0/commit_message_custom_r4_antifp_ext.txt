@@ -1,0 +1,20 @@
+custom_r4_antifp_ext: R4 Anti-FP Extensions (--fp-timezone, --fp-screen, --fp-lang, WebGL caps) & 3-Locale Ultra Packaging
+
+Modified 8 files cleanly on top of custom_r3_stealth_antifp:
+1. third_party/blink/renderer/platform/fp_stealth_helper.h
+   - Parse --fp-timezone, --fp-screen (<WxH>), --fp-lang
+   - Add WebGLCaps & GetAlignedWebGLCaps() per GPU family (NVIDIA / Intel / AMD)
+2. chrome/browser/chrome_content_browser_client.cc
+   - Forward fp-timezone, fp-screen, fp-lang switches from browser to all renderer processes
+3. third_party/blink/renderer/core/timezone/timezone_controller.cc
+   - Apply process-wide ICU default timezone & V8/Worker notification for --fp-timezone
+4. third_party/blink/renderer/core/frame/screen.cc
+   - Apply --fp-screen logical dimensions with Win11 40px taskbar availHeight & zero availLeft/Top
+5. third_party/blink/renderer/core/frame/navigator_language.cc
+   - Apply --fp-lang to JS navigator.language & navigator.languages (main thread & Web Workers)
+6. chrome/browser/renderer_preferences_util.cc
+   - Sync HTTP Accept-Language header with --fp-lang when anti-FP is enabled
+7. third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+   - Align 11 GL_MAX_* capability queries (texture/renderbuffer/viewport/uniforms/varyings) to spoofed GPU family
+8. chrome/tools/build/win/create_installer_archive.py
+   - Trim staged locales to keep ONLY en-US.pak, zh-CN.pak, zh-TW.pak and enforce BCJ2+LZMA d27 ultra compression
