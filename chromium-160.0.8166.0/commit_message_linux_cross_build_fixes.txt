@@ -1,0 +1,1 @@
+Fix Linux host cross-compilation guards (IS_WIN / V8_OS_WIN / HAVE_WIN32_THREADS / _WIN32) and Wow64.h include case sensitivity for Win7 SP1 x64 Chromium 160.0.8166.0    2026-12-15    linux_cross_build_fixes
